@@ -1,0 +1,42 @@
+#!/usr/bin/env zsh
+
+zmodload zsh/zutil
+
+local -a headers_opt range_opt query_opt expect_opt
+
+# -h: lines of headers
+# -n: selection index, if it is QUERY, query string will be used
+# -q: query string
+# -e: expect key
+zparseopts -E h:=headers_opt n:=range_opt q:=query_opt e:=expect_opt
+
+local -i num_headers=${headers_opt[2]:-${TTB_HEADER_LINES:-0}}
+local range_val=${range_opt[2]:-}
+local query_val=${query_opt[2]:-${TTB_QUERY:-}}
+local expect_val=${expect_opt[2]:-}
+
+print -r -- "${query_val//\"/}"
+print -r -- "$expect_val"
+print -r -- "<QUERY>${query_val//\"/}</QUERY>" >&2
+
+local -a lines=()
+local input
+while IFS= read -r input; do
+    lines+=(${input%$'\033[00m'})
+done
+
+for ((i = 1; i <= num_headers; i++)); do
+    print -r -- $lines[i] >&2
+done
+
+lines[1,num_headers]=()
+
+for i in {1..$#lines}; do
+    print -r -- ${lines[i]//$'\0'}"<EC>" >&2
+done
+
+if [[ $range_val != QUERY ]]; then
+    for i in ${(s:,:)range_val}; do
+        print -r -- $lines[i]
+    done
+fi

@@ -1,0 +1,32 @@
+#!/usr/bin/env zsh
+# fzf look for the Tab completion picker (catppuccin colors, borders).
+#
+# Sourced: defines the global array _ttb_look_args (no process spawn).
+# Executed: prints the arguments one per line.
+
+typeset -ga _ttb_look_args=(
+  --style=full
+  --list-border=rounded
+  --input-border=rounded
+  --header-border=inline
+  --header-lines-border=inline
+  --input-label=' fzf '
+  --prompt=$'\uf002  '
+  --pointer='>'
+  --marker='•'
+  --gutter=' '
+  --highlight-line
+  --no-separator
+  --no-scrollbar
+  --ghost='Type to filter'
+  --info=inline-right
+  --color='fg:#cdd6f4,fg+:#a6e3a1,bg+:#313244,hl:#f38ba8,hl+:#f38ba8'
+  --color='border:#6c7086,list-border:#6c7086,input-border:#6c7086,preview-border:#6c7086'
+  --color='label:#cdd6f4'
+  --color='prompt:#f38ba8,query:#f38ba8,info:#f38ba8,spinner:#f5c2e7'
+  --color='pointer:#a6e3a1,marker:#a6e3a1,header:#89b4fa,ghost:#6c7086,gutter:-1'
+)
+
+if [[ $ZSH_EVAL_CONTEXT == toplevel* ]] && (( ${#funcstack} == 0 )); then
+  print -rl -- "${_ttb_look_args[@]}"
+fi

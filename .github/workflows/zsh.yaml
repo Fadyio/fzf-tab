@@ -1,0 +1,41 @@
+name: Zsh compatibility
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        zsh_version:
+          - 5.3.1
+          - 5.5.1
+          - 5.6.2
+          - 5.7.1
+          - 5.8
+          - 5.9
+    container:
+      image: zshusers/zsh:${{ matrix.zsh_version }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 1
+
+      - name: install dependencies
+        run: apt update && apt-get install -y git curl fzf build-essential autoconf libncurses-dev
+
+      - name: test completion
+        run: cd test && zsh -f runtests.zsh fzf-tab.ztst
+
+      - name: build binary module
+        run: zsh -fc 'source ./fzf-tab.zsh && build-fzf-tab-module'
+
+      - name: test binary module
+        run: cd test && zsh -f runtests.zsh fzf-tab.ztst

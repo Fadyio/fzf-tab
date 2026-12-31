@@ -1,0 +1,41 @@
+#!/usr/bin/env zsh
+emulate -L zsh -o cbases -o octalzeroes -o typeset_silent
+
+local REPLY
+local -a reply stat lstat
+
+zstat -A lstat -L -- "$1"
+# follow symlink to get target mode (needed for colorization)
+if [[ -n $lstat[14] ]]; then
+  zstat -A stat -- "$1" 2>/dev/null
+fi
+
+fzf-tab-lscolors::from-mode "$1" "$lstat[3]" "${stat[3]-}"
+# fall back to name
+[[ -z $REPLY ]] && fzf-tab-lscolors::from-name "$1"
+
+# If this is a symlink
+if [[ -n $lstat[14] ]]; then
+  local sym_color=$REPLY
+  local rsv_color=$REPLY
+  local rsv=$lstat[14]
+  local rsv_full_path
+  if [[ $rsv == /* ]]; then
+    rsv_full_path=$rsv
+  else
+    rsv_full_path="${1:h}/$rsv"
+  fi
+  # If this is not a broken symlink
+  if [[ -e $rsv_full_path ]]; then
+    zstat -A stat -- "$rsv_full_path"
+    fzf-tab-lscolors::from-mode "$rsv_full_path" "$stat[3]"
+    # fall back to name
+    [[ -z $REPLY ]] && fzf-tab-lscolors::from-name "$rsv_full_path"
+    rsv_color=$REPLY
+  fi
+  dpre=$'\033[0m\033['$sym_color'm'
+  dsuf+=$'\033[0m -> \033['$rsv_color'm'$rsv$'\033[0m'
+else
+  dpre=$'\033[0m\033['$REPLY'm'
+  dsuf=$'\033[0m'$dsuf
+fi

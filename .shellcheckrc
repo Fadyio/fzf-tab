@@ -1,0 +1,4 @@
+# fzf-tab uses zsh, not bash/sh
+shell=bash
+# These are expected in zsh scripts
+disable=SC2034,SC2086,SC2154,SC1090,SC1091,SC2296,SC2298,SC2299

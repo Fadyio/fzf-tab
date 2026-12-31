@@ -1,0 +1,9 @@
+#!/usr/bin/env zsh
+emulate -L zsh -o pipe_fail
+local tab_home=$FZF_TAB_HOME
+if [[ -d $tab_home/.git ]]; then
+  git -C "$tab_home" describe --long --tags --abbrev=7 2>/dev/null | sed 's/\([^-]*-g\)/r\1/;s/-/./g' \
+    || printf "r%s.%s" "$(git -C "$tab_home" rev-list --count HEAD)" "$(git -C "$tab_home" rev-parse --short=7 HEAD)"
+else
+  echo unknown
+fi

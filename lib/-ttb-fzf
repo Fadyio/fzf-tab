@@ -1,0 +1,403 @@
+#!/usr/bin/env zsh
+# Runs the picker. Result goes to $reply (declared by the caller):
+#   reply=(<query> <key> <selections...>)
+# Called directly from -ttb-complete (no command substitution).
+
+local tab_home=$FZF_TAB_HOME
+
+# One private (0700) scratch directory per shell, reused across Tab presses
+# and emptied after each run; removed when the shell exits. This replaces a
+# mktemp + rm -rf (two process spawns) on every Tab.
+(( $+builtins[zf_rm] )) || zmodload -F zsh/files b:zf_rm 2>/dev/null
+local tmp_dir=${_ttb_tmp_dir-}
+if [[ -z $tmp_dir || ! -d $tmp_dir || ! -O $tmp_dir || -L $tmp_dir ]]; then
+  local tmp_root=${TMPDIR:-/tmp}
+  [[ -n $tmp_root ]] || tmp_root=/tmp
+  local old_umask
+  old_umask=$(umask)
+  umask 077
+  tmp_dir=$(command mktemp -d "${tmp_root%/}/fzf-tab.XXXXXXXXXX") || {
+    umask "$old_umask"
+    print -u2 -- "fzf-tab: failed to create a private temporary directory"
+    return 1
+  }
+  umask "$old_umask"
+  typeset -g _ttb_tmp_dir=$tmp_dir
+  -ttb-cleanup-tmp() {
+    [[ -n ${_ttb_tmp_dir-} && $_ttb_tmp_dir == */fzf-tab.* ]] || return 0
+    if (( $+builtins[zf_rm] )); then
+      zf_rm -rf -- "$_ttb_tmp_dir" 2>/dev/null
+    else
+      command rm -rf -- "$_ttb_tmp_dir" 2>/dev/null
+    fi
+  }
+  autoload -Uz add-zsh-hook && add-zsh-hook zshexit -ttb-cleanup-tmp
+fi
+
+{
+local fzf_preview_init fzf_preview2_init
+local fzf_command fzf_preview fzf_preview2 fzf_min_height popup switch_group use_fzf_default_opts
+local -a fzf_flags fzf_bindings switch_group_keys
+local ret=0
+
+-ttb-zstyle -s fzf-command fzf_command || fzf_command=fzf
+-ttb-zstyle -a fzf-flags fzf_flags
+-ttb-zstyle -s fzf-preview fzf_preview
+-ttb-zstyle -s fzf-preview2 fzf_preview2
+-ttb-zstyle -s fzf-min-height fzf_min_height || fzf_min_height=12
+-ttb-zstyle -s popup popup
+-ttb-zstyle -a fzf-bindings fzf_bindings
+-ttb-zstyle -a switch-group switch_group_keys || switch_group_keys=(F1 F2)
+-ttb-zstyle -s use-fzf-default-opts use_fzf_default_opts || use_fzf_default_opts=no
+
+# Detect debug-command (used for testing)
+local -a debug_command
+-ttb-zstyle -a debug-command debug_command
+if (( ${#debug_command} )); then
+  # Pass original (unstripped) group names as headers for test framework compatibility
+  local -a _dbg_headers=()
+  local _g
+  for _g in "${_ttb_orig_groups[@]}"; do
+    [[ -n $_g ]] && _dbg_headers+="$_g"
+  done
+  local _dbg_out
+  _dbg_out=$(print -rl -- "${_dbg_headers[@]}" "${_ttb_complist[@]}" | \
+    TTB_QUERY=$_ttb_query TTB_HEADER_LINES=$#_dbg_headers "${debug_command[@]}" "${fzf_flags[@]}")
+  ret=$?
+  reply=("${(@f)_dbg_out}")
+  return $ret
+fi
+
+local fzf_input_file="$tmp_dir/fzf-input"
+local compcap_file="$tmp_dir/compcap"
+local groups_file="$tmp_dir/groups"
+local fzf_preview_file="$tmp_dir/ttb_preview_init.zsh"
+local fzf_preview2_file="$tmp_dir/ttb_preview2_init.zsh"
+local fzf_output_file="$tmp_dir/fzf-output"
+
+local entry desc meta word_val bs=$'\2' nul=$'\0'
+local first_meta=${_ttb_compcap[1]#*$bs}
+local meta_iprefix=''
+if [[ $first_meta == *$nul'IPREFIX'$nul* ]]; then
+  meta_iprefix=${first_meta#*$nul'IPREFIX'$nul}
+  meta_iprefix=${meta_iprefix%%$nul*}
+fi
+
+if [[ -n $meta_iprefix && $_ttb_query == "$meta_iprefix"* ]]; then
+  local -i _desc_has_iprefix=0 _ip_len=${#meta_iprefix}
+  local _sample
+  for _sample in "${_ttb_compcap[@]:0:20}"; do
+    desc=${_sample%%$bs*}
+    [[ $desc == "$meta_iprefix"* ]] && { _desc_has_iprefix=1; break; }
+  done
+  if (( ! _desc_has_iprefix )); then
+    _ttb_query=${_ttb_query[_ip_len+1,-1]}
+  fi
+fi
+
+# Determine if dotfiles should be shown:
+# 1. Query starts with '.' → show dotfiles
+# 2. Completing inside a git repo → show dotfiles
+# 3. Otherwise → hide dotfiles from file completions
+local -i _show_dotfiles=1 _is_file_completion=0
+
+# Check if this is a file completion (has realdir metadata)
+for entry in "${_ttb_compcap[@]:0:1}"; do
+  meta=${entry#*$bs}
+  if [[ $meta == *$nul'realdir'$nul* ]]; then
+    _is_file_completion=1
+    break
+  fi
+done
+
+if (( _is_file_completion )); then
+  _show_dotfiles=0
+  [[ $_ttb_query == .* ]] && _show_dotfiles=1
+
+  if (( ! _show_dotfiles )); then
+    # Check if the directory being completed is inside a git repo
+    local _check_dir=""
+    for entry in "${_ttb_compcap[@]:0:1}"; do
+      meta=${entry#*$bs}
+      if [[ $meta == *$nul'realdir'$nul* ]]; then
+        _check_dir=${meta#*$nul'realdir'$nul}
+        _check_dir=${_check_dir%%$nul*}
+        break
+      fi
+    done
+    [[ -z $_check_dir ]] && _check_dir=$PWD
+    # Inside a git work tree? Look for .git upwards instead of spawning git.
+    local _d=${_check_dir:A}
+    while [[ -n $_d ]]; do
+      [[ -e $_d/.git ]] && { _show_dotfiles=1; break; }
+      [[ $_d == / ]] && break
+      _d=${_d:h}
+    done
+  fi
+fi
+
+# Prepare input lines: "INDEX\0DISPLAY" where DISPLAY is the colored
+# _ttb_complist entry (which itself may contain NUL-separated fields:
+# description and type suffix). INDEX is the 1-based position in
+# _ttb_compcap so --accept-nth=1 returns it and --preview can look the
+# candidate up by index. Indices follow _ttb_compcap (not the display
+# order): dotfile-filtered entries keep their compcap index but are not
+# shown; that is fine because lookup is by compcap position.
+# _ttb_complist is sorted and deduplicated, so its order differs from
+# _ttb_compcap. Map each display line back to its compcap index through the
+# description (field 2 of the display line, same format in the C module).
+local -a fzf_input_lines=() _idx_list
+if (( $#_ttb_complist_idx && $#_ttb_complist_idx == $#_ttb_complist )) \
+  && (( ! ${#${(M)_ttb_complist:#*$'\4'*}} )); then
+  # Fast path: -ttb-generate-complist recorded each line's compcap index,
+  # so zip index and display in one printf (no per-line zsh loop).
+  local _joined
+  printf -v _joined '%s\0%s\4' "${(@)_ttb_complist_idx:^_ttb_complist}"
+  fzf_input_lines=("${(@ps:\4:)${_joined%$'\4'}}")
+  # hide dotfiles: the description (display field 2) starts with '.'
+  (( _show_dotfiles )) || fzf_input_lines=("${(@)fzf_input_lines:#<->$'\0'[^$'\0']#$'\0'.*}")
+else
+# _desc_idx: first compcap index per description; _desc_dup: the queue of
+# later indices for duplicate descriptions (same word in several groups).
+local -A _desc_idx=() _desc_dup=()
+local -i _idx=0 _first
+for entry in "${_ttb_compcap[@]}"; do
+  (( _idx++ ))
+  desc=${entry%%$bs*}
+  if (( $+_desc_idx[$desc] )); then
+    _desc_dup[$desc]+="$_idx "
+  else
+    _desc_idx[$desc]=$_idx
+  fi
+done
+local _cl_line
+for _cl_line in "${_ttb_complist[@]}"; do
+  # display line is "prefix NUL desc NUL suffix": desc is field 2
+  [[ $_cl_line == *$nul* ]] || continue
+  desc=${${_cl_line#*$nul}%%$nul*}
+  [[ $desc == .* ]] && (( ! _show_dotfiles )) && continue
+  (( $+_desc_idx[$desc] )) || continue
+  _first=$_desc_idx[$desc]
+  # Duplicates: consume in order, keep the last index for extra lines.
+  if [[ -n ${_desc_dup[$desc]-} ]]; then
+    _idx_list=(${=_desc_dup[$desc]})
+    _desc_idx[$desc]=$_idx_list[1]
+    _desc_dup[$desc]="${(j: :)_idx_list[2,-1]}"
+  fi
+  fzf_input_lines+="$_first"$'\0'"$_cl_line"
+done
+
+fi
+
+if (( $#fzf_input_lines == 0 )); then
+  local line rest
+  _idx=0
+  for line in "${_ttb_complist[@]}"; do
+    (( _idx++ ))
+    if [[ $line == *$nul* ]]; then
+      rest=${line#*$nul}; desc=${rest%%$nul*}
+    else
+      desc=$line
+    fi
+    if [[ $desc == .* ]] && (( ! _show_dotfiles )); then
+      continue
+    fi
+    fzf_input_lines+="$_idx"$'\0'"$line"
+  done
+fi
+
+if (( $#_ttb_headers )); then
+  local -a header_lines=()
+  local _line rest2
+  for _line in "${_ttb_headers[@]}"; do
+    # Header lines are fed first (fzf --header-lines) and need a display
+    # field; prefix with an empty index field (fzf strips them anyway).
+    header_lines+=$'\0'"$_line"
+  done
+  fzf_input_lines=("$header_lines[@]" "${fzf_input_lines[@]}")
+fi
+
+print -rl -- "${fzf_input_lines[@]}" > "$fzf_input_file"
+
+if [[ -z $fzf_preview ]]; then
+  local -i _has_files=0
+  for entry in "${_ttb_compcap[@]}"; do
+    if [[ $entry == *$nul'realdir'* ]]; then
+      _has_files=1; break
+    fi
+  done
+  if (( _has_files )); then
+    fzf_preview='
+      if [[ -d $realpath ]]; then
+        local -a eza_flags=("--icons" "--color-scale-mode" "gradient" "--long" "--header" "--git" "--sort=extension" "--color=always")
+        local -a ls_flags=("-1")
+        if [[ -d "$realpath/.git" ]]; then
+          eza_flags+=("-a")
+          ls_flags+=("-A")
+        fi
+        local ls_color="--color=always"
+        [[ $OSTYPE == (darwin|freebsd)* ]] && ls_color="-G"
+        if (( $+commands[eza] )); then
+          eza "${eza_flags[@]}" "$realpath"
+        else
+          ls "${ls_flags[@]}" $ls_color "$realpath" 2>/dev/null || ls "${ls_flags[@]}" "$realpath"
+        fi
+      elif [[ -f $realpath ]]; then
+        if (( $+commands[bat] )); then
+          bat --color=always --decorations=always --paging=never --terminal-width="${FZF_PREVIEW_COLUMNS:-$COLUMNS}" --line-range=:500 "$realpath"
+        else
+          head -n 500 "$realpath"
+        fi
+      fi
+    '
+  fi
+fi
+
+if [[ -z $fzf_preview2 ]]; then
+  local -i _p2_is_file=0
+  for entry in "${_ttb_compcap[@]:0:1}"; do
+    meta=${entry#*$bs}
+    [[ $meta == *$nul'realdir'$nul* ]] && _p2_is_file=1
+  done
+  if (( _p2_is_file )); then
+    fzf_preview2='
+      if [[ -n $realpath ]] \
+        && command git -C "${realpath:h}" rev-parse --is-inside-work-tree &>/dev/null; then
+        command git log --oneline --color=always -n 15 -- "$realpath" 2>/dev/null
+      elif [[ -n $realpath ]]; then
+        stat "$realpath" 2>/dev/null || ls -ld -- "$realpath" 2>/dev/null
+      fi
+    '
+  elif [[ $_ttb_curcontext == *:(git-checkout|git-switch|git-branch|git-merge|git-rebase):* ]]; then
+    fzf_preview2='
+      if [[ -n $word ]]; then
+        command git diff --stat --color=always HEAD..."$word" 2>/dev/null \
+          || command git diff --stat --color=always "$word" 2>/dev/null
+      fi
+    '
+  fi
+fi
+
+if [[ -n $fzf_preview || -n $fzf_preview2 ]]; then
+  fzf_preview_init=$(<"$tab_home/lib/-ttb-preview.tpl")
+  local words_dump='typeset -a words=()'
+  (( $+words )) && words_dump="typeset -a words=( ${(j: :)${(@qq)words}} )"
+  print -rl -- "${_ttb_compcap[@]}" > "$compcap_file"
+  print -rl -- "${_ttb_groups[@]}"  > "$groups_file"
+  fzf_preview_init=${fzf_preview_init//__TTB_COMPCAP__/${(q)compcap_file}}
+  fzf_preview_init=${fzf_preview_init//__TTB_GROUPS__/${(q)groups_file}}
+  fzf_preview_init=${fzf_preview_init//__TTB_WORDS_DUMP__/$words_dump}
+  print -r -- "$fzf_preview_init"$'\n'"${fzf_preview}" > "$fzf_preview_file"
+  if [[ -n $fzf_preview2 ]]; then
+    local fzf_preview2_init=${fzf_preview_init//TTB_PANE_OFFSET/TTB_PANE_OFFSET2}
+    fzf_preview2_init=${fzf_preview2_init//TTB_PANE_OFFSET2:-1/TTB_PANE_OFFSET2:-2}
+    print -r -- "$fzf_preview2_init"$'\n'"${fzf_preview2}" > "$fzf_preview2_file"
+  fi
+fi
+
+local -a fzf_cmd=("${(z)fzf_command}")
+
+# Use all the space left below the prompt.
+# fzf-tab-complete measures the cursor row in the main shell
+# ($_ttb_cursor_row); fall back to 60% of the screen when it is unknown.
+# Never go below fzf-min-height (fzf then scrolls the screen).
+local -i _rows=${_ttb_orig_lines:-$LINES} _height=0
+if (( ${_ttb_cursor_row:-0} > 0 )); then
+  _height=$(( _rows - _ttb_cursor_row ))
+else
+  _height=$(( _rows * 60 / 100 ))
+fi
+(( _height < ${fzf_min_height:-12} )) && _height=${fzf_min_height:-12}
+
+local -a fzf_args=(
+  --ansi
+  --multi
+  --cycle
+  --layout=reverse
+  --tiebreak=begin
+  --delimiter='\x00'
+  --with-nth=2..
+  --accept-nth=1
+  --header-lines=$#_ttb_headers
+  --query="$_ttb_query"
+  --print-query
+  --height=$_height
+  --min-height=${fzf_min_height:-12}
+)
+# Picker look (catppuccin colors, borders): lib/-ttb-look-args.
+(( $+_ttb_look_args )) || source "$tab_home/lib/-ttb-look-args"
+fzf_args+=("${_ttb_look_args[@]}")
+[[ $popup == yes ]] && fzf_args+=(--popup=center,80%,70%)
+
+local fzf_binds='tab:down,btab:up,change:first,ctrl-space:toggle,alt-p:toggle-preview2,ctrl-/:toggle-preview'
+if (( $#fzf_bindings )); then
+  fzf_binds+=","${(j:,:)fzf_bindings}
+fi
+fzf_args+=(--bind="$fzf_binds")
+
+# Group switching (F1 = previous, F2 = next by default), like upstream fzf-tab.
+local -i has_groups=0
+(( $#_ttb_headers )) && has_groups=1
+if (( has_groups )) && (( $#switch_group_keys >= 2 )); then
+  local switch_cmd="$commands[zsh] -f ${(q)tab_home}/lib/ttb-switch-group ${(q)fzf_input_file} $#_ttb_headers"
+  fzf_args+=(--bind="${switch_group_keys[1]}:reload($switch_cmd -1),${switch_group_keys[2]}:reload($switch_cmd 1)")
+fi
+
+if [[ -n $fzf_preview ]]; then
+  fzf_args+=(--preview="$commands[zsh] -f ${(q)fzf_preview_file} {1}" \
+            --preview-window='right,65%,border-rounded,noinfo,<80(down,50%,border-rounded,noinfo)')
+fi
+
+if [[ -n $fzf_preview2 ]] && (( ${FZF_TAB_HAS_PREVIEW2:-0} )); then
+  fzf_args+=(--preview2="$commands[zsh] -f ${(q)fzf_preview2_file} {1}" \
+            --preview2-window='30%,border-rounded,noinfo')
+fi
+
+local key_pattern='(enter|esc|tab|backtab|space|backspace|delete|home|end|pageup|pagedown|up|down|left|right|ctrl-[[:alnum:]-]##|alt-[[:alnum:]-]##|f[1-9]|f1[0-2])'
+local -a fzf_expect=()
+[[ -n $continuous_trigger && $continuous_trigger == ${~key_pattern} ]] && fzf_expect+=$continuous_trigger
+[[ -n $print_query && $print_query == ${~key_pattern} ]] && fzf_expect+=$print_query
+[[ -n $accept_line && $accept_line == ${~key_pattern} ]] && fzf_expect+=$accept_line
+typeset -Ua fzf_expect
+local expect_arg=${(j:,:)fzf_expect}
+[[ -n $expect_arg ]] && fzf_args+=(--expect="$expect_arg")
+
+local fzf_default_opts=''
+if [[ $use_fzf_default_opts == yes ]]; then
+  fzf_default_opts=$FZF_DEFAULT_OPTS
+fi
+
+local fzf_output_text
+FZF_DEFAULT_OPTS=$fzf_default_opts COLUMNS=$_ttb_orig_columns LINES=$_ttb_orig_lines SHELL=$ZSH_NAME "${fzf_cmd[@]}" "${fzf_args[@]}" "${fzf_flags[@]}" < "$fzf_input_file" >| "$fzf_output_file" || ret=$?
+
+fzf_output_text=$(<"$fzf_output_file")
+local -a fzf_output=("${(@f)fzf_output_text}")
+
+# fzf with --print-query prints: <query> <key-if-any> <selections...>
+local picked_key=''
+if (( $#fzf_output )) && [[ -n $expect_arg ]] \
+  && (( ${fzf_expect[(Ie)${fzf_output[2]}]} )); then
+  picked_key=$fzf_output[2]
+fi
+
+if (( ret == 0 )); then
+  reply=("${fzf_output[1]}" "$picked_key")
+  # With --expect, fzf always prints a key line (empty on plain enter).
+  local -i _sel_start=2
+  [[ -n $expect_arg ]] && _sel_start=3
+  (( $#fzf_output >= _sel_start )) && reply+=("${fzf_output[_sel_start,-1]}")
+fi
+return $ret
+} always {
+  # Empty the scratch dir (keeps it for the next Tab; no process spawn).
+  if [[ -n $tmp_dir && $tmp_dir == */fzf-tab.* ]]; then
+    local -a _ttb_tmp_files=("$tmp_dir"/*(DN))
+    if (( $#_ttb_tmp_files )); then
+      if (( $+builtins[zf_rm] )); then
+        zf_rm -rf -- "${_ttb_tmp_files[@]}" 2>/dev/null
+      else
+        command rm -rf -- "${_ttb_tmp_files[@]}" 2>/dev/null
+      fi
+    fi
+  fi
+}

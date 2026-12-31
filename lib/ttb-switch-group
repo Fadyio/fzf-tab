@@ -1,0 +1,83 @@
+#!/hint/zsh
+# Ported from Aloxaf/fzf-tab lib/ftb-switch-group (MIT), adapted for fzf-tab:
+# fzf-tab complies entries carry a group ANSI prefix; fzf-tab entries are
+# "INDEX\0DISPLAY" lines where DISPLAY starts with the group color, so the
+# group marker is taken from field 2. Usage:
+#   ttb-switch-group <input-file> <header-lines> <offset> [active-group-style]
+# Prints the header lines plus the entries of the newly selected group.
+emulate -L zsh -o extended_glob
+
+zmodload zsh/mapfile
+
+local input_file=$1 header_lines=$2 offset=$3 active_group_style=${4:-bold}
+
+local -a list=("${(@f)mapfile[$input_file]}")
+
+# --- group marker detection ---------------------------------------------
+# Display field (field 2) starts with a group SGR like $'\e[94m' when groups
+# exist. A lone reset ($'\e[0m') means LS_COLORS only, i.e. no real groups.
+local -Ua group_sgr_prefixes
+local entry rest display
+local -i _start=$(( ${header_lines:-0} + 1 ))
+local -i _i
+for (( _i = _start; _i <= $#list; _i++ )); do
+  entry=$list[_i]
+  rest=${entry#*$'\0'}
+  [[ $rest == $entry ]] && continue
+  display=${rest%%$'\0'*}
+  local _esc=$'\033['
+  local _prefix=''
+  if [[ $display == ${_esc}* ]]; then
+    _prefix=${display%%m*}m
+    local _code=${_prefix#${_esc}}
+    _code=${_code%m}
+    case $_code in
+      ([0-9\;]##) group_sgr_prefixes+=$_prefix ;;
+    esac
+  fi
+done
+
+# if the only marker is reset, there are no real groups
+if (( $#group_sgr_prefixes == 1 )) && [[ $group_sgr_prefixes[1] == $'\e[0m' ]]; then
+  group_sgr_prefixes=()
+fi
+
+if (( $#group_sgr_prefixes == 0 )); then
+  print -l -- "${list[@]}"
+  return 0
+fi
+
+# calculate and persist current group index
+# the index starts from 2, because switching from "all" to "group 1" looks weird
+local state_file="${input_file}.current-group"
+local current=2
+if [[ -f $state_file ]]; then
+  current=$(( $(<"$state_file") + offset ))
+fi
+(( current > $#group_sgr_prefixes )) && current=1
+(( current == 0 )) && current=$#group_sgr_prefixes
+print -r -- $current >| "$state_file"
+
+# configure style of active header
+local sgr_on='' sgr_off=''
+case $active_group_style in
+  (bold)          sgr_on=$'\x1b[1m';    sgr_off=$'\x1b[22m' ;;
+  (underline)     sgr_on=$'\x1b[4m';    sgr_off=$'\x1b[24m' ;;
+  (bold,underline) sgr_on=$'\x1b[1;4m'; sgr_off=$'\x1b[22;24m' ;;
+  (none)          sgr_on='';            sgr_off='' ;;
+  (*)             sgr_on=$'\x1b[1m';    sgr_off=$'\x1b[22m' ;;  # fallback
+esac
+
+# print headers
+if (( header_lines != 0 )); then
+  print -l -- "${list[1,header_lines]}"
+fi
+
+local current_prefix=$group_sgr_prefixes[current]
+for (( _i = _start; _i <= $#list; _i++ )); do
+  entry=$list[_i]
+  rest=${entry#*$'\0'}
+  [[ $rest == $entry ]] && continue
+  display=${rest%%$'\0'*}
+  [[ $display == ${current_prefix}* ]] && print -r -- "$entry"
+done

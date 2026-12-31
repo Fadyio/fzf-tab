@@ -1,0 +1,7 @@
+name=fadyio/tvtab
+link=dynamic
+load=no
+
+autofeatures="b:tv-tab-compcap-generate b:tv-tab-candidates-generate p:FZF_TAB_MODULE_VERSION"
+
+objects="tvtab.o"

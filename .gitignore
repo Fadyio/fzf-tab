@@ -1,0 +1,7 @@
+*.zwc
+.zcompdump
+.DS_Store
+modules/Src/fadyio/*.so
+modules/Src/fadyio/*.bundle
+*.log
+.antigravitycli/

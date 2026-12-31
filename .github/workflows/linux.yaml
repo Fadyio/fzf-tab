@@ -1,0 +1,47 @@
+name: Linux compatibility
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ["ubuntu:latest", "archlinux:latest"]
+    container:
+      image: ${{ matrix.os }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 1
+
+      - name: install dependencies
+        run: |
+          if [ "${{ matrix.os }}" = "ubuntu:latest" ]; then
+            apt-get update
+            apt-get install -y zsh git curl fzf build-essential autoconf libncurses-dev
+          elif [ "${{ matrix.os }}" = "archlinux:latest" ]; then
+            pacman -Syu --noconfirm
+            pacman -S --noconfirm zsh base-devel git fzf
+          fi
+
+      - name: test completion
+        run: cd test && zsh -f runtests.zsh fzf-tab.ztst cables-pbt.ztst
+
+      - name: build binary module
+        run: zsh -fc 'source ./fzf-tab.zsh && build-fzf-tab-module'
+
+      - name: test binary module
+        run: cd test && zsh -f runtests.zsh fzf-tab.ztst cables-pbt.ztst

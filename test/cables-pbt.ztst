@@ -1,0 +1,341 @@
+# Property-based tests for the cable loader (lib/-ttb-load-cables).
+# Feature: cables-system
+#
+# These tests generate randomized inputs and verify that universal properties
+# hold across all valid executions of the cable loader.
+
+%prep
+  # Set up a clean environment for cable loader testing
+  emulate -R zsh
+  setopt extendedglob
+
+  # Create a temporary directory for PBT tests
+  ZTST_PBT_DIR=${TMPPREFIX:-/tmp/zsh}.cables-pbt.$$
+  rm -rf $ZTST_PBT_DIR
+  mkdir -p $ZTST_PBT_DIR
+
+  # Helper: generate a random alphanumeric string of given length
+  _pbt_randstr() {
+    local len=${1:-8}
+    local chars='abcdefghijklmnopqrstuvwxyz0123456789'
+    local result=''
+    integer i
+    for (( i = 0; i < len; i++ )); do
+      result+=${chars[$((RANDOM % ${#chars} + 1))]}
+    done
+    print -r -- "$result"
+  }
+
+  # Helper: generate a random context suffix
+  _pbt_rand_context_suffix() {
+    print -r -- "complete:$(_pbt_randstr $((RANDOM % 6 + 3)))-$(_pbt_randstr $((RANDOM % 5 + 2))):*"
+  }
+
+  # Helper: set up fresh FZF_TAB_HOME with loader
+  _pbt_setup() {
+    rm -rf $ZTST_PBT_DIR/home
+    mkdir -p $ZTST_PBT_DIR/home/cables
+    mkdir -p $ZTST_PBT_DIR/home/lib
+    cp $ZTST_srcdir/../lib/-ttb-load-cables $ZTST_PBT_DIR/home/lib/-ttb-load-cables
+    cp $ZTST_srcdir/../lib/-ttb-cable-helpers.zsh $ZTST_PBT_DIR/home/lib/-ttb-cable-helpers.zsh
+  }
+
+  # Helper: run loader and get zstyle registrations
+  _pbt_load_and_list() {
+    local user_dir_arg=${1:-}
+    (
+      FZF_TAB_HOME=$ZTST_PBT_DIR/home
+      zstyle -d ':fzf-tab:*' fzf-preview 2>/dev/null
+      if [[ -n $user_dir_arg ]]; then
+        zstyle ':fzf-tab:cables' config-directory "$user_dir_arg"
+      fi
+      . $ZTST_PBT_DIR/home/lib/-ttb-load-cables
+      zstyle -L ':fzf-tab:*' fzf-preview
+    ) 2>/dev/null
+  }
+
+  # Property 1: Cable file discovery
+  _pbt_property1() {
+    setopt localoptions
+    integer iterations=100 failures=0 i j num_zsh_bundled num_non_zsh num_zsh_user
+    typeset bundled_dir user_dir ctx fname ext output c
+    typeset -a expected_ctxs non_zsh_exts
+    non_zsh_exts=(txt sh bash py rb conf yaml)
+    for (( i = 1; i <= iterations; i++ )); do
+      _pbt_setup
+      bundled_dir=$ZTST_PBT_DIR/home/cables
+      user_dir=$ZTST_PBT_DIR/home/user-cables
+      mkdir -p $user_dir
+      num_zsh_bundled=$((RANDOM % 5 + 1))
+      expected_ctxs=()
+      for (( j = 1; j <= num_zsh_bundled; j++ )); do
+        ctx=":fzf-tab:$(_pbt_rand_context_suffix)"
+        printf '%s\n' "# @cable $ctx" "true" > $bundled_dir/b${i}_${j}.zsh
+        expected_ctxs+=($ctx)
+      done
+      num_non_zsh=$((RANDOM % 3 + 1))
+      for (( j = 1; j <= num_non_zsh; j++ )); do
+        ext=${non_zsh_exts[$((RANDOM % ${#non_zsh_exts} + 1))]}
+        printf '%s\n' "# @cable :fzf-tab:complete:shouldnotappear${i}x${j}:*" "true" > $bundled_dir/d${i}_${j}.${ext}
+      done
+      num_zsh_user=$((RANDOM % 4))
+      for (( j = 1; j <= num_zsh_user; j++ )); do
+        ctx=":fzf-tab:$(_pbt_rand_context_suffix)"
+        printf '%s\n' "# @cable $ctx" "true" > $user_dir/u${i}_${j}.zsh
+        expected_ctxs+=($ctx)
+      done
+      printf '%s\n' "# @cable :fzf-tab:complete:usershouldnotappear${i}:*" "true" > $user_dir/d${i}.conf
+      output=$(_pbt_load_and_list "$user_dir")
+      for c in $expected_ctxs; do
+        if [[ $output != *${c}* ]]; then
+          (( failures++ ))
+          print "Property 1: FAIL at iteration $i - missing: $c"
+          return 1
+        fi
+      done
+      if [[ $output == *shouldnotappear* ]]; then
+        (( failures++ ))
+        print "Property 1: FAIL at iteration $i - non-.zsh processed"
+        return 1
+      fi
+    done
+    print "Property 1: $iterations iterations, $failures failures"
+  }
+
+  # Property 2: User cable precedence
+  _pbt_property2() {
+    setopt localoptions
+    integer iterations=100 failures=0 i
+    typeset bundled_dir user_dir shared_ctx resolved
+    for (( i = 1; i <= iterations; i++ )); do
+      _pbt_setup
+      bundled_dir=$ZTST_PBT_DIR/home/cables
+      user_dir=$ZTST_PBT_DIR/home/user-cables
+      mkdir -p $user_dir
+      shared_ctx=":fzf-tab:complete:overlap$(_pbt_randstr 5):*"
+      printf '%s\n' "# @cable $shared_ctx" "echo bundled" > $bundled_dir/ov${i}.zsh
+      printf '%s\n' "# @cable $shared_ctx" "echo user" > $user_dir/ov${i}.zsh
+      resolved=$(
+        FZF_TAB_HOME=$ZTST_PBT_DIR/home
+        zstyle -d ':fzf-tab:*' fzf-preview 2>/dev/null
+        zstyle ':fzf-tab:cables' config-directory "$user_dir"
+        . $ZTST_PBT_DIR/home/lib/-ttb-load-cables
+        typeset pv
+        zstyle -s "$shared_ctx" fzf-preview pv
+        print -r -- "$pv"
+      ) 2>/dev/null
+      if [[ $resolved != *"$user_dir/ov${i}.zsh"* ]]; then
+        (( failures++ ))
+        print "Property 2: FAIL at iteration $i - user cable not preferred"
+        return 1
+      fi
+    done
+    print "Property 2: $iterations iterations, $failures failures"
+  }
+
+  # Property 3: Header-only parsing boundary
+  _pbt_property3() {
+    setopt localoptions
+    integer iterations=100 failures=0 i j num_header num_post
+    typeset bundled_dir cable_file ctx output c
+    typeset -a header_ctxs post_ctxs
+    for (( i = 1; i <= iterations; i++ )); do
+      _pbt_setup
+      bundled_dir=$ZTST_PBT_DIR/home/cables
+      num_header=$((RANDOM % 4 + 1))
+      num_post=$((RANDOM % 3 + 1))
+      cable_file=$bundled_dir/hdr${i}.zsh
+      header_ctxs=()
+      post_ctxs=()
+      for (( j = 1; j <= num_header; j++ )); do
+        ctx=":fzf-tab:complete:hdr${i}d${j}$(_pbt_randstr 3):*"
+        header_ctxs+=($ctx)
+        print -r -- "# @cable $ctx" >> $cable_file
+        (( RANDOM % 3 == 0 )) && print "" >> $cable_file
+        (( RANDOM % 3 == 0 )) && print "# comment" >> $cable_file
+      done
+      print -r -- "typeset x=1" >> $cable_file
+      for (( j = 1; j <= num_post; j++ )); do
+        ctx=":fzf-tab:complete:post${i}d${j}$(_pbt_randstr 3):*"
+        post_ctxs+=($ctx)
+        print -r -- "# @cable $ctx" >> $cable_file
+      done
+      output=$(_pbt_load_and_list)
+      for c in $header_ctxs; do
+        if [[ $output != *${c}* ]]; then
+          (( failures++ ))
+          print "Property 3: FAIL at iteration $i - header ctx missing: $c"
+          return 1
+        fi
+      done
+      for c in $post_ctxs; do
+        if [[ $output == *${c}* ]]; then
+          (( failures++ ))
+          print "Property 3: FAIL at iteration $i - post-code ctx found: $c"
+          return 1
+        fi
+      done
+    done
+    print "Property 3: $iterations iterations, $failures failures"
+  }
+
+  # Property 4: Parse-and-register round trip
+  _pbt_property4() {
+    setopt localoptions
+    integer iterations=100 failures=0 i j num_directives registered_count
+    typeset bundled_dir cable_file ctx output c
+    typeset -a expected_ctxs
+    for (( i = 1; i <= iterations; i++ )); do
+      _pbt_setup
+      bundled_dir=$ZTST_PBT_DIR/home/cables
+      num_directives=$((RANDOM % 6 + 1))
+      cable_file=$bundled_dir/rt${i}.zsh
+      expected_ctxs=()
+      for (( j = 1; j <= num_directives; j++ )); do
+        ctx=":fzf-tab:complete:rt${i}d${j}$(_pbt_randstr 4):*"
+        expected_ctxs+=($ctx)
+        print -r -- "# @cable $ctx" >> $cable_file
+      done
+      print -r -- "true" >> $cable_file
+      output=$(_pbt_load_and_list)
+      registered_count=0
+      for c in $expected_ctxs; do
+        if [[ $output == *${c}* ]]; then
+          (( registered_count++ ))
+        fi
+      done
+      if (( registered_count != num_directives )); then
+        (( failures++ ))
+        print "Property 4: FAIL at iteration $i - expected $num_directives, got $registered_count"
+        return 1
+      fi
+      if [[ $output != *"$cable_file"* ]]; then
+        (( failures++ ))
+        print "Property 4: FAIL at iteration $i - cable file not in registration"
+        return 1
+      fi
+    done
+    print "Property 4: $iterations iterations, $failures failures"
+  }
+
+  # Property 5: Invalid context pattern rejection
+  _pbt_property5() {
+    setopt localoptions
+    integer iterations=100 failures=0 i j num_invalid
+    typeset bundled_dir cable_file prefix output
+    typeset -a invalid_prefixes
+    invalid_prefixes=(
+      ":completion:" ":other:" "fzf-tab:" ":FZF-TAB:" "/fzf-tab:"
+      "random:" ":foobar:" "no-colon" ":fzf-Tab:" ":Fzf-tab:"
+    )
+    for (( i = 1; i <= iterations; i++ )); do
+      _pbt_setup
+      bundled_dir=$ZTST_PBT_DIR/home/cables
+      cable_file=$bundled_dir/inv${i}.zsh
+      num_invalid=$((RANDOM % 4 + 1))
+      for (( j = 1; j <= num_invalid; j++ )); do
+        prefix=${invalid_prefixes[$((RANDOM % ${#invalid_prefixes} + 1))]}
+        print -r -- "# @cable ${prefix}complete:inv${i}d${j}:*" >> $cable_file
+      done
+      print -r -- "true" >> $cable_file
+      output=$(_pbt_load_and_list)
+      if [[ -n $output ]]; then
+        (( failures++ ))
+        print "Property 5: FAIL at iteration $i - got registration for invalid pattern"
+        return 1
+      fi
+    done
+    print "Property 5: $iterations iterations, $failures failures"
+  }
+
+  # Property 6: Enable/disable toggle
+  _pbt_property6() {
+    setopt localoptions
+    integer iterations=100 failures=0 i
+    typeset bundled_dir ctx enable_val output_enabled output_disabled output_unset
+    typeset -a enabling_values
+    enabling_values=(
+      "yes" "Yes" "YES" "true" "True" "1" "on" "ON"
+      "No" "NO" "nO" "nope" "n" "N" "false" "0" "off"
+      "enabled" "disable" "disabled" "no " " no"
+    )
+    for (( i = 1; i <= iterations; i++ )); do
+      _pbt_setup
+      bundled_dir=$ZTST_PBT_DIR/home/cables
+      ctx=":fzf-tab:complete:tog${i}$(_pbt_randstr 4):*"
+      printf '%s\n' "# @cable $ctx" "true" > $bundled_dir/tog${i}.zsh
+      # Pick a random enabling value — should register
+      enable_val=${enabling_values[$((RANDOM % ${#enabling_values} + 1))]}
+      output_enabled=$(
+        FZF_TAB_HOME=$ZTST_PBT_DIR/home
+        zstyle -d ':fzf-tab:*' fzf-preview 2>/dev/null
+        zstyle -d ':fzf-tab:cables' enabled 2>/dev/null
+        zstyle ':fzf-tab:cables' enabled "$enable_val"
+        . $ZTST_PBT_DIR/home/lib/-ttb-load-cables
+        zstyle -L ':fzf-tab:*' fzf-preview
+      ) 2>/dev/null
+      if [[ $output_enabled != *${ctx}* ]]; then
+        (( failures++ ))
+        print "Property 6: FAIL at iteration $i - value '$enable_val' disabled cables"
+        return 1
+      fi
+      # 'no' should disable
+      output_disabled=$(
+        FZF_TAB_HOME=$ZTST_PBT_DIR/home
+        zstyle -d ':fzf-tab:*' fzf-preview 2>/dev/null
+        zstyle -d ':fzf-tab:cables' enabled 2>/dev/null
+        zstyle ':fzf-tab:cables' enabled "no"
+        . $ZTST_PBT_DIR/home/lib/-ttb-load-cables
+        zstyle -L ':fzf-tab:*' fzf-preview
+      ) 2>/dev/null
+      if [[ -n $output_disabled ]]; then
+        (( failures++ ))
+        print "Property 6: FAIL at iteration $i - 'no' did not disable"
+        return 1
+      fi
+      # Unset should enable
+      output_unset=$(
+        FZF_TAB_HOME=$ZTST_PBT_DIR/home
+        zstyle -d ':fzf-tab:cables' enabled 2>/dev/null
+        zstyle -d ':fzf-tab:*' fzf-preview 2>/dev/null
+        . $ZTST_PBT_DIR/home/lib/-ttb-load-cables
+        zstyle -L ':fzf-tab:*' fzf-preview
+      ) 2>/dev/null
+      if [[ $output_unset != *${ctx}* ]]; then
+        (( failures++ ))
+        print "Property 6: FAIL at iteration $i - unset disabled cables"
+        return 1
+      fi
+    done
+    print "Property 6: $iterations iterations, $failures failures"
+  }
+
+%test
+
+  _pbt_property1
+0:Feature: cables-system, Property 1: Cable file discovery
+>Property 1: 100 iterations, 0 failures
+
+  _pbt_property2
+0:Feature: cables-system, Property 2: User cable precedence
+>Property 2: 100 iterations, 0 failures
+
+  _pbt_property3
+0:Feature: cables-system, Property 3: Header-only parsing boundary
+>Property 3: 100 iterations, 0 failures
+
+  _pbt_property4
+0:Feature: cables-system, Property 4: Parse-and-register round trip
+>Property 4: 100 iterations, 0 failures
+
+  _pbt_property5
+0:Feature: cables-system, Property 5: Invalid context pattern rejection
+>Property 5: 100 iterations, 0 failures
+
+  _pbt_property6
+0:Feature: cables-system, Property 6: Enable/disable toggle
+>Property 6: 100 iterations, 0 failures
+
+%clean
+
+  rm -rf $ZTST_PBT_DIR

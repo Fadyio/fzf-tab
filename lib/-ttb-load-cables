@@ -1,0 +1,87 @@
+#!/usr/bin/env zsh
+
+emulate -L zsh
+
+# Check if cables are disabled
+local enabled
+if zstyle -s ':fzf-tab:cables' enabled enabled && [[ $enabled == no ]]; then
+  return 0
+fi
+
+# Discover bundled cable files
+local -a bundled_files=()
+if [[ -d $FZF_TAB_HOME/cables ]]; then
+  bundled_files=($FZF_TAB_HOME/cables/*.zsh(N))
+fi
+
+# Discover user cable files (if a config directory is configured)
+local -a user_files=()
+local config_dir
+if zstyle -s ':fzf-tab:cables' config-directory config_dir && [[ -d $config_dir ]]; then
+  user_files=($config_dir/*.zsh(N))
+fi
+
+# Concatenate: bundled first, then user (user loaded after for zstyle precedence)
+local -a cable_files=($bundled_files $user_files)
+
+# Nothing to do if no cable files found
+if (( $#cable_files == 0 )); then
+  return 0
+fi
+
+# Compute helpers path once (outside the loop)
+local helpers_file=$FZF_TAB_HOME/lib/-ttb-cable-helpers.zsh
+
+# Process each cable file. The file is read in one go ($(<file) does not
+# fork in zsh) rather than with `read`, which reads one byte at a time.
+local cable_file line pattern ctx
+local -a contexts contexts2
+for cable_file in $cable_files; do
+  # Parse # @cable / # @cable2 directives from the file header
+  contexts=()
+  contexts2=()
+  for line in "${(@f)$(<$cable_file)}"; do
+    # Blank lines are allowed in the header — skip them
+    if [[ -z $line || $line == [[:space:]]# ]]; then
+      continue
+    fi
+    # Non-comment line means end of header
+    if [[ $line != \#* ]]; then
+      break
+    fi
+    # Check for # @cable2 directive (secondary preview pane)
+    if [[ $line == '# @cable2 '* ]]; then
+      pattern=${line#\# @cable2 }
+      # Only accept patterns starting with :fzf-tab:
+      if [[ $pattern == ':fzf-tab:'* ]]; then
+        contexts2+=($pattern)
+      fi
+      continue
+    fi
+    # Check for # @cable directive
+    if [[ $line == '# @cable '* ]]; then
+      pattern=${line#\# @cable }
+      # Only accept patterns starting with :fzf-tab:
+      if [[ $pattern == ':fzf-tab:'* ]]; then
+        contexts+=($pattern)
+      fi
+    fi
+  done
+
+  # Skip files with no valid directives
+  if (( $#contexts == 0 && $#contexts2 == 0 )); then
+    continue
+  fi
+
+  # Register zstyle fzf-preview entries for each valid context.
+  for ctx in $contexts; do
+    zstyle "$ctx" fzf-preview ". ${(q)helpers_file}; . ${(q)cable_file}"
+  done
+
+  # Register zstyle fzf-preview2 entries (pane 2, same cable with TTB_PANE=2).
+  for ctx in $contexts2; do
+    zstyle "$ctx" fzf-preview2 ". ${(q)helpers_file}; TTB_PANE=2; . ${(q)cable_file}"
+  done
+done
+
+return 0

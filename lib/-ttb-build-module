@@ -1,0 +1,71 @@
+#!/usr/bin/env zsh
+emulate -LR zsh -o extended_glob -o err_return
+
+local tab_home=$FZF_TAB_HOME
+local zsh_version=${1:-${FZF_TAB_ZSH_SRC_VERSION:-$ZSH_VERSION}}
+
+if [[ $zsh_version != [[:alnum:]_.-]## || $zsh_version == -* ]]; then
+  print -u2 -- "fzf-tab: unsafe Zsh source version: $zsh_version"
+  return 1
+fi
+
+local zsh_src_dir="./zsh/$zsh_version"
+
+# macOS builds may need bundle extension if the host Zsh uses bundle modules.
+local bundle nproc
+if [[ $OSTYPE == darwin* ]]; then
+  local -a existing_bundles=()
+  [[ -n ${module_path[1]-} ]] && existing_bundles=("${module_path[1]}"/**/*.bundle(#qN))
+  (( $#existing_bundles )) && bundle=true
+  nproc=$(command sysctl -n hw.logicalcpu 2>/dev/null) || nproc=1
+else
+  nproc=$(command nproc 2>/dev/null) || nproc=1
+fi
+[[ $nproc == <-> ]] || nproc=1
+(( nproc > 0 )) || nproc=1
+
+# Clone Zsh source code if it does not exist yet.
+[[ -d $zsh_src_dir ]] || {
+  command git clone --depth=1 --branch "zsh-$zsh_version" -- https://github.com/zsh-users/zsh "$zsh_src_dir"
+}
+
+ln -sf -- "$PWD/Src/tvtab.c"   "$zsh_src_dir/Src/Modules/"
+ln -sf -- "$PWD/Src/tvtab.mdd" "$zsh_src_dir/Src/Modules/"
+
+# Build Zsh.
+cd -q -- "$zsh_src_dir"
+
+command git checkout -- .
+
+if [[ $zsh_version == "5.9" ]]; then
+  local patch_dir="$tab_home/modules/patches"
+  if [[ -d $patch_dir ]]; then
+    command git apply --exclude=ChangeLog -- "$patch_dir/4c89849c98172c951a9def3690e8647dae76308f.patch"
+    command git apply --exclude=ChangeLog -- "$patch_dir/ab4d62eb975a4c4c51dd35822665050e2ddc6918.patch"
+  fi
+fi
+
+[[ -f ./configure ]] || ./Util/preconfig
+
+if [[ ! -f ./Makefile ]]; then
+  local -a configure_args=(
+    --disable-gdbm
+    --disable-pcre
+    --without-tcsetpgrp
+    --prefix=/tmp/zsh-fzf-tab-module
+  )
+  [[ -n $bundle ]] && configure_args+=(DL_EXT=bundle)
+  ./configure "${configure_args[@]}"
+fi
+
+command make "-j$nproc"
+
+# We only need fadyio/tvtab.so or fadyio/tvtab.bundle.
+local -a module_artifacts=(./Src/Modules/tvtab.(so|bundle)(N))
+if (( $#module_artifacts != 1 )); then
+  print -u2 -- "fzf-tab: expected exactly one built tvtab module artifact, found $#module_artifacts"
+  return 1
+fi
+
+mkdir -p -- "$tab_home/modules/Src/fadyio"
+mv -f -- "${module_artifacts[1]}" "$tab_home/modules/Src/fadyio/${module_artifacts[1]:t}"
